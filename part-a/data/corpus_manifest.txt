@@ -1,0 +1,11 @@
+# 10 sample documents (2 per class). Full corpus: data/bbcsport.zip
+athletics_001.txt
+athletics_002.txt
+cricket_001.txt
+cricket_002.txt
+football_001.txt
+football_002.txt
+rugby_001.txt
+rugby_002.txt
+tennis_001.txt
+tennis_002.txt
