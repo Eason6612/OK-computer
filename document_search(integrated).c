@@ -1,11 +1,3 @@
-// COMP1028 Document Search and Information Retrieval System: integrated loader, index, search and menu.
-//
-// Build: gcc -std=c11 -Wall -Wextra -Wpedantic document_search_en.c -o search
-//
-// Run the menu: load a collection, build the index, then search/save.
-//
-// manifest.txt lists one .txt file name per line; documents live in corpus.
-
 #include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
@@ -70,6 +62,13 @@ typedef struct WordNode {
     struct WordNode *next;
 } WordNode;
 
+// Index statistics snapshot.
+typedef struct {
+    int terms;
+    int postings;
+    int tokens;
+} IndexStats;
+
 // One search result.
 typedef struct {
     int doc_id;
@@ -101,7 +100,6 @@ static void tok_emit(Tokenizer *t);
 static void tok_feed(Tokenizer *t, const char *buf, size_t len);
 int tokenize_buffer(const char *buf, size_t len, TokenSink sink, void *ctx);
 int tokenize_file(FILE *fp, TokenSink sink, void *ctx);
-int normalize_word(const char *src, int src_len, char *dst, int dst_size);
 DocCollection *dc_create(void);
 void dc_destroy(DocCollection *dc);
 static int dc_reserve(DocCollection *dc, int need);
@@ -122,11 +120,7 @@ static unsigned int BKDRHash(const char *word);
 static void free_postings(Posting *posting);
 WordNode *find_word(const char *word);
 void add_word(const char *word, int doc_id);
-Posting *get_postings(const char *word);
-int get_doc_freq(const char *word);
-int index_term_count(void);
-int index_posting_count(void);
-int index_total_tokens(void);
+IndexStats get_index_stats(void);
 static int compare_words(const void *left, const void *right);
 static int collect_words(WordNode ***out_array);
 int save_index(const char *filename);
@@ -257,25 +251,6 @@ int tokenize_file(FILE *fp, TokenSink sink, void *ctx)
     return (int)t.tokens;
 }
 
-// Normalize one word: lowercase it and keep letters/digits only.
-int normalize_word(const char *src, int src_len, char *dst, int dst_size)
-{
-    int i;
-    int n = 0;
-
-    if (src == NULL || dst == NULL || dst_size <= 0) {
-        return 0;
-    }
-    for (i = 0; i < src_len && n < dst_size - 1; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (!is_term_char(c)) {
-            break;
-        }
-        dst[n++] = (char)tolower(c);
-    }
-    dst[n] = '\0';
-    return n;
-}
 
 // Create an empty document collection.
 DocCollection *dc_create(void)
@@ -453,13 +428,13 @@ static char *trim(char *s)
     char *p = s;
     size_t len;
 
-    while (*p == ' ' || *p == '\t') {
+    while (*p == ' ' || *p == 9) {
         p++;
     }
     len = strlen(p);
-    while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r' ||
-                       p[len - 1] == ' ' || p[len - 1] == '\t')) {
-        p[--len] = '\0';
+    while (len > 0 && (p[len - 1] == 10 || p[len - 1] == 13 ||
+                       p[len - 1] == ' ' || p[len - 1] == 9)) {
+        p[--len] = 0;
     }
     return p;
 }
@@ -478,7 +453,6 @@ int dc_load_manifest(DocCollection *dc, const char *manifest_path, const char *b
     if (dc == NULL || manifest_path == NULL) {
         return -1;
     }
-
     fp = fopen(manifest_path, "r");
     if (fp == NULL) {
         return -2;
@@ -486,7 +460,8 @@ int dc_load_manifest(DocCollection *dc, const char *manifest_path, const char *b
 
     while (fgets(line, sizeof line, fp) != NULL) {
         char *name = trim(line);
-        if (name[0] == '\0' || name[0] == '#') {
+
+        if (name[0] == 0 || name[0] == '#') {
             continue;
         }
         if (n == cap) {
@@ -516,7 +491,8 @@ int dc_load_manifest(DocCollection *dc, const char *manifest_path, const char *b
             loaded++;
         } else {
             dc->failed_loads++;
-            fprintf(stderr, "[warn] cannot load document: %s\n", names[i]);
+            fprintf(stderr, "[warn] cannot load document: %s", names[i]);
+            putchar(10);
         }
         free(names[i]);
     }
@@ -654,36 +630,17 @@ void add_word(const char *word, int doc_id)
     ++g_total_tokens;
 }
 
-// Return a word's posting list.
-Posting *get_postings(const char *word)
-{
-    WordNode *node = find_word(word);
-    return node != NULL ? node->postings : NULL;
-}
 
-// Return a word's document frequency (df).
-int get_doc_freq(const char *word)
-{
-    WordNode *node = find_word(word);
-    return node != NULL ? node->doc_count : 0;
-}
 
-// Return the number of unique terms.
-int index_term_count(void)
+// Return an index statistics snapshot.
+IndexStats get_index_stats(void)
 {
-    return g_term_count;
-}
+    IndexStats stats;
 
-// Return the number of postings.
-int index_posting_count(void)
-{
-    return g_posting_count;
-}
-
-// Return the number of indexed tokens.
-int index_total_tokens(void)
-{
-    return g_total_tokens;
+    stats.terms = g_term_count;
+    stats.postings = g_posting_count;
+    stats.tokens = g_total_tokens;
+    return stats;
 }
 
 // qsort comparator for WordNode pointers by word.
@@ -1215,31 +1172,32 @@ static void load_collection(DocCollection **collection, int *index_built)
     if (!prompt_line("Manifest file [manifest.txt]: ", input, sizeof input)) {
         return;
     }
-    if (input[0] != '\0') {
+    if (input[0] != 0) {
         copy_text(manifest, sizeof manifest, input);
     }
 
     if (!prompt_line("Corpus directory [corpus]: ", input, sizeof input)) {
         return;
     }
-    if (input[0] != '\0') {
+    if (input[0] != 0) {
         copy_text(corpus, sizeof corpus, input);
     }
 
     new_collection = dc_create();
     if (new_collection == NULL) {
-        printf("Out of memory.\n");
+        puts("Out of memory.");
         return;
     }
 
     loaded = dc_load_manifest(new_collection, manifest, corpus);
     if (loaded < 0) {
-        printf("Cannot open manifest: %s\n", manifest);
+        printf("Cannot open manifest: %s", manifest);
+        putchar(10);
         dc_destroy(new_collection);
         return;
     }
     if (loaded == 0) {
-        printf("No documents loaded. Keeping the previous collection.\n");
+        puts("No documents loaded. Keeping the previous collection.");
         dc_destroy(new_collection);
         return;
     }
@@ -1250,15 +1208,17 @@ static void load_collection(DocCollection **collection, int *index_built)
     clear_last_search();
     *index_built = 0;
 
-    printf("Loaded %d document(s), failed %d, total terms %ld.\n",
+    printf("Loaded %d document(s), failed %d, total terms %ld.",
            dc_count(new_collection), new_collection->failed_loads,
            dc_total_terms(new_collection));
+    putchar(10);
 }
 
 // Print collection, index, and per-document statistics.
 static void print_statistics(const DocCollection *dc, int index_built)
 {
     int i;
+    IndexStats stats = get_index_stats();
 
     if (dc == NULL) {
         printf("No collection loaded.\n");
@@ -1274,9 +1234,9 @@ static void print_statistics(const DocCollection *dc, int index_built)
     if (!index_built) {
         printf("Index not built or loaded.\n");
     } else {
-        printf("Unique terms     : %d\n", index_term_count());
-        printf("Postings         : %d\n", index_posting_count());
-        printf("Indexed tokens   : %d\n", index_total_tokens());
+        printf("Unique terms     : %d\n", stats.terms);
+        printf("Postings         : %d\n", stats.postings);
+        printf("Indexed tokens   : %d\n", stats.tokens);
     }
 
     printf("\n--- Per-document statistics ---\n");
@@ -1289,7 +1249,7 @@ static void print_statistics(const DocCollection *dc, int index_built)
         }
     }
 
-    if (index_built && (long)g_total_tokens != dc_total_terms(dc)) {
+    if (index_built && (long)stats.tokens != dc_total_terms(dc)) {
         printf("Note: indexed tokens differ from collection total.\n");
     }
 }
@@ -1348,6 +1308,7 @@ static void save_report(const DocCollection *dc, int index_built)
     FILE *file;
     int i;
     int limit;
+    IndexStats stats = get_index_stats();
 
     if (dc == NULL) {
         printf("No collection loaded.\n");
@@ -1375,9 +1336,9 @@ static void save_report(const DocCollection *dc, int index_built)
 
     fprintf(file, "Index\n");
     if (index_built) {
-        fprintf(file, "  unique terms   : %d\n", index_term_count());
-        fprintf(file, "  postings       : %d\n", index_posting_count());
-        fprintf(file, "  indexed tokens : %d\n", index_total_tokens());
+        fprintf(file, "  unique terms   : %d\n", stats.terms);
+        fprintf(file, "  postings       : %d\n", stats.postings);
+        fprintf(file, "  indexed tokens : %d\n", stats.tokens);
     } else {
         fprintf(file, "  not built or loaded\n");
     }
@@ -1493,8 +1454,9 @@ static void save_index_interactive(int index_built)
     }
 
     if (save_index(path)) {
+        IndexStats stats = get_index_stats();
         printf("Saved %d terms and %d postings to %s.\n",
-               index_term_count(), index_posting_count(), path);
+               stats.terms, stats.postings, path);
     } else {
         printf("Could not save index.\n");
     }
@@ -1520,8 +1482,9 @@ static void load_index_interactive(const DocCollection *dc, int *index_built)
     if (load_index(path)) {
         *index_built = 1;
         clear_last_search();
+        IndexStats stats = get_index_stats();
         printf("Unique terms: %d, postings: %d, tokens: %d.\n",
-               index_term_count(), index_posting_count(), index_total_tokens());
+               stats.terms, stats.postings, stats.tokens);
     } else {
         *index_built = 0;
         printf("Could not load index.\n");
@@ -1583,9 +1546,9 @@ int main(void)
                 printf("Indexed %d/%d documents in %.3f ms.\n",
                        indexed, dc_count(collection),
                        1000.0 * (double)(end - start) / (double)CLOCKS_PER_SEC);
+                IndexStats stats = get_index_stats();
                 printf("Unique terms: %d, postings: %d, tokens: %d.\n",
-                       index_term_count(), index_posting_count(),
-                       index_total_tokens());
+                       stats.terms, stats.postings, stats.tokens);
             }
             break;
 
